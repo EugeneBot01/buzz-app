@@ -610,10 +610,6 @@ fn bundled_manifests_for(gateway: Option<&gateway::Native>) -> Vec<Manifest> {
             "../../../src/bundled/relay-staff/manifest.json"
         ))
         .expect("relay staff manifest"),
-        serde_json::from_str(include_str!(
-            "../../../src/bundled/relay-notes/manifest.json"
-        ))
-        .expect("relay notes manifest"),
         // Buzz Team: team-workspace.
         serde_json::from_str(include_str!(
             "../../../src/bundled/team-workspace/manifest.json"
