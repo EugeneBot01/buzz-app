@@ -824,6 +824,11 @@ async fn admit_app_data(
     community: &str,
 ) -> Result<()> {
     verify_owned_event(host, event).await?;
+    // Team: plaintext team app data (onboarding defaults, calendar, sections…)
+    // passed the same check at signing; it is not an encrypted channel recipe.
+    if template(event, "").is_ok_and(|t| team_app_data(&t)) {
+        return Ok(());
+    }
     // Sidebar preferences and channel recipes share kind 30078; the `d` coordinate selects the contract.
     let sidebar = event["tags"].as_array().is_some_and(|tags| {
         tags.iter().any(|tag| {
