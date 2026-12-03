@@ -4703,3 +4703,17 @@ fn huddle_end_requires_one_parent_and_a_distinct_room() {
         assert!(validate_event("https://relay.test", &event).is_err());
     }
 }
+
+#[test]
+fn team_app_data_skips_the_recipe_guard_but_buzz_recipes_do_not() {
+    let event = |topics: &[&str]| {
+        let mut tags = vec![serde_json::json!(["d", "team-onboarding:wss://relay.test"])];
+        tags.extend(topics.iter().map(|t| serde_json::json!(["t", t])));
+        serde_json::json!({"kind": 30078, "tags": tags})
+    };
+    assert!(is_team_app_data(&event(&["team-onboarding"])));
+    assert!(is_team_app_data(&event(&["team-calendar"])));
+    assert!(!is_team_app_data(&event(&["buzz-channel-kit-v1"])));
+    assert!(!is_team_app_data(&event(&["team-onboarding", "buzz-team-payload-v1"])));
+    assert!(!is_team_app_data(&event(&[])));
+}

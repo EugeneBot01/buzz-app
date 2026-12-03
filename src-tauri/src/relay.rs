@@ -818,6 +818,19 @@ async fn verify_owned_event(host: &IdentityHost, event: &serde_json::Value) -> R
     verify_signature(event)
 }
 
+fn is_team_app_data(event: &serde_json::Value) -> bool {
+    let topics: Vec<&str> = event["tags"]
+        .as_array()
+        .map(|tags| {
+            tags.iter()
+                .filter(|tag| tag[0] == "t")
+                .filter_map(|tag| tag[1].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    topics.iter().any(|t| t.starts_with("team-")) && !topics.iter().any(|t| t.starts_with("buzz-"))
+}
+
 async fn admit_app_data(
     host: &IdentityHost,
     event: &serde_json::Value,
@@ -835,6 +848,12 @@ async fn admit_app_data(
     });
     if sidebar {
         return host.admit_sidebar(event.clone()).await;
+    }
+    // Team: the team's own shared documents (calendar, default channels,
+    // sections, shortcuts…) are plaintext kind 30078 under a `team-` topic, not
+    // channel recipes; Buzz's own recipe topics all start with `buzz-`.
+    if is_team_app_data(event) {
+        return Ok(());
     }
     kit::validate_ciphertext(host, event, community).await?;
     Ok(())
