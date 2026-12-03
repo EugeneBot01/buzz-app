@@ -14,36 +14,58 @@ import type { RelaySession } from "../relay/session";
 import type { ComposerSession } from "./composer-session";
 import { MessageLink } from "../conversation/MessageLink";
 import { parseBuzzLink } from "../navigation/buzz-links";
-import { messageLinkParts } from "./message-link-parts";
+import { bareHostParts, messageLinkParts } from "./message-link-parts";
 import { labelText } from "./label-text";
+import { placeholder } from "./placeholder-characters";
 import {
   ReferenceText,
   channelForLink,
   channelLinkLabel,
   emptyReferenceDirectory,
-  MentionLabel,
+  ProfileMention,
 } from "./ReferenceText";
 import { profileKey } from "../profiles/target";
-import referenceStyles from "../../shared/InlineReference.module.css";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkBreaks from "remark-breaks";
-import remarkGfm from "remark-gfm";
 import { remarkSpoilers } from "./remark-spoilers";
 import type { ConversationExtensions } from "../conversation/contracts";
-import { CodeFence, observeTableOverflow } from "../markdown/code-blocks";
+import {
+  CodeFence,
+  OverflowBatchContext,
+  observeTableOverflow,
+  observeTableOverflowBatched,
+} from "../markdown/code-blocks";
+import {
+  isMarkdownTooDeep,
+  peekGfm,
+  remarkCachedTree,
+  remarkSingletonGfm,
+} from "../markdown/parse-cache";
 import { InlineText } from "../conversation/InlineText";
 import type { ChannelMessage, Profile } from "../relay/contracts";
-import { emojiMatches, linkPart, messageParts } from "../relay/emoji";
-import { safeLinkUrl, visibleHtmlSource } from "../relay/message-content";
+import {
+  emojiMatches,
+  isNumericTimeShortcode,
+  linkPart,
+  messageParts,
+} from "../relay/emoji";
+import {
+  safeLinkUrl,
+  scanMarkdown,
+  visibleHtmlSource,
+} from "../relay/message-content";
 import styles from "./Messages.module.css";
-import { profileMentionNames, profileMentionParts } from "./profile-mentions";
+import {
+  checkedHandle,
+  profileMentionNames,
+  renderedProfileMentionParts,
+} from "./profile-mentions";
 import {
   isLiteralMarkdownContext,
   isPlainProse,
   plainProseTree,
   preparedMarkdown,
   recentResults,
-  type LiteralRange,
   type PreparedMarkdown,
 } from "./markdown-preparation";
 
@@ -68,14 +90,15 @@ type InlinePart = {
   target?: string | undefined;
   literal?: boolean;
 };
-type ProtectedContent = {
+export type ProtectedContent = {
   content: string;
   prefix: string;
   parts: InlinePart[];
 };
+
 /** Bind exact names on the FULL signed body, before Markdown decodes escapes or
  * divides emphasis. Reference labels must also survive unchanged for resolution. */
-function protectInlineContent(
+export function protectInlineContent(
   row: Pick<
     ChannelMessage,
     | "content"
@@ -83,13 +106,15 @@ function protectInlineContent(
     | "attachmentSeams"
     | "mentions"
     | "mentionReferences"
+    | "mentionLabels"
     | "emoji"
   >,
   profiles: ReadonlyMap<string, Profile> | undefined,
-  literalRanges: readonly LiteralRange[],
+  prepared: Extract<ReturnType<typeof preparedMarkdown>, { kind: "markdown" }>,
   agents: typeof emptyReferenceDirectory.agents,
   spoilerDelimiters: readonly number[],
 ): ProtectedContent {
+  const { literalRanges } = prepared;
   let rangeIndex = 0;
   const isLiteral = (start: number, end: number) => {
     while (
@@ -102,7 +127,7 @@ function protectInlineContent(
 
   // Numeric entities can manufacture private-use characters during parsing too.
   // Choose an unused prefix in that decoded source; never trust a fixed marker.
-  const decoded = row.content.replace(
+  const decoded = prepared.content.replace(
     /&#(x[a-f\d]{1,6}|\d{1,7});/gi,
     (entity, number: string) => {
       const code =
@@ -112,14 +137,14 @@ function protectInlineContent(
       return code <= 0x10ffff ? String.fromCodePoint(code) : entity;
     },
   );
-  const used = new Set(
-    [...decoded.matchAll(/[\uE000\uFFFC](\d+)\uE001/g)].map(
-      (match) => match[1],
-    ),
+  const nonces = new RegExp(
+    `[${placeholder.start}${placeholder.mention}](\\d+)${placeholder.separator}`,
+    "g",
   );
+  const used = new Set([...decoded.matchAll(nonces)].map((match) => match[1]));
   let nonce = 0;
   while (used.has(String(nonce))) nonce++;
-  const prefix = `\uE000${nonce}\uE001`;
+  const prefix = `${placeholder.start}${nonce}${placeholder.separator}`;
   const parts: InlinePart[] = [];
   const token = (part: InlinePart) => {
     parts.push(part);
@@ -131,17 +156,21 @@ function protectInlineContent(
     // clients could read.
     // U+FFFC is a Unicode symbol, not Markdown syntax. Keep it inside the
     // nonce-protected token so restoration removes only generated characters.
-    const start = part.target ? `\uFFFC${nonce}\uE001` : prefix;
+    const start = part.target
+      ? `${placeholder.mention}${nonce}${placeholder.separator}`
+      : prefix;
     const end =
-      part.target && /[\p{P}\p{S}]$/u.test(part.text) ? "\uFFFC" : "\uE002";
+      part.target && /[\p{P}\p{S}]$/u.test(part.text)
+        ? placeholder.mention
+        : placeholder.end;
     return `${start}${parts.length - 1}${end}`;
   };
   let offset = 0;
-  const content = profileMentionParts(row, profiles, agents)
+  const content = renderedProfileMentionParts(row, profiles, agents, prepared)
     .map((segment) => {
       const start = offset;
       offset += segment.text.length;
-      if (segment.target && !isLiteral(start, offset)) return token(segment);
+      if (segment.target) return token(segment);
       let partOffset = start;
       return messageParts(segment.text)
         .map((part) => {
@@ -168,7 +197,15 @@ function protectInlineContent(
               ? []
               : Array.from(emojiMatches(part, row.emoji ?? []), (match) => ({
                   ...match,
-                  literal: undefined,
+                  // Preserve the full-source boundary after mention segmentation,
+                  // including during the inline plugin's later text scan.
+                  literal: isNumericTimeShortcode(
+                    prepared.content,
+                    partStart + match.start,
+                    match.emoji.shortcode,
+                  )
+                    ? part.slice(match.start, match.end)
+                    : undefined,
                 }))),
             ...(urlPart ? [] : encoded),
             ...spoilerDelimiters
@@ -195,7 +232,7 @@ function protectInlineContent(
             // not an HTML/autolink opener, so this remains a text delimiter.
             result +=
               "spoiler" in match
-                ? `<${prefix}spoiler\uE002>`
+                ? `<${prefix}spoiler${placeholder.end}>`
                 : token(
                     match.literal
                       ? { text: match.literal, literal: true }
@@ -211,9 +248,9 @@ function protectInlineContent(
   return { content, prefix, parts };
 }
 
-const placeholderPattern = (protectedContent: ProtectedContent) =>
+export const placeholderPattern = (protectedContent: ProtectedContent) =>
   new RegExp(
-    `[\uE000\uFFFC]${protectedContent.prefix.slice(1)}(\\d+)[\uE002\uFFFC]`,
+    `[${placeholder.start}${placeholder.mention}]${protectedContent.prefix.slice(1)}(\\d+)[${placeholder.end}${placeholder.mention}]`,
     "g",
   );
 
@@ -226,6 +263,8 @@ function inlineProtectionKey(
   const mentions = identities.map((id) => [
     id,
     ...profileMentionNames(profiles?.get(id)),
+    // Only a checked handle outranks namesakes, so its status rebinds.
+    checkedHandle(profiles?.get(id)),
   ]);
   const mentioned = new Set(identities);
   const agentNames = agents
@@ -234,6 +273,7 @@ function inlineProtectionKey(
   const emoji = row.emoji?.map(({ shortcode, url }) => [shortcode, url]);
   return JSON.stringify([
     row.edited === true,
+    row.mentionLabels,
     row.attachmentSeams,
     mentions,
     agentNames,
@@ -475,9 +515,15 @@ const markdownComponents: Components = {
   img: (props) => useMessageComponents().img(props),
   span: (props) => useMessageComponents().span(props),
   pre: (props) => useMessageComponents().pre(props),
-  table: ({ node: _node, ...props }) => (
-    <table ref={observeTableOverflow} {...props} />
-  ),
+  table: function MessageTable({ node: _node, ...props }) {
+    const batched = useContext(OverflowBatchContext);
+    return (
+      <table
+        ref={batched ? observeTableOverflowBatched : observeTableOverflow}
+        {...props}
+      />
+    );
+  },
 };
 
 export function MessageMarkdown({
@@ -542,7 +588,7 @@ export function EditedMarker() {
   return <span className={`${styles.edited} select-none`}> (edited)</span>;
 }
 
-function PreparedMessageMarkdown({
+const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
   row: sourceRow,
   prepared,
   directory = emptyReferenceDirectory,
@@ -561,66 +607,13 @@ function PreparedMessageMarkdown({
   prepared: Extract<PreparedMarkdown, { kind: "markdown" }>;
   resolveName: (pubkey: string, fallback: string) => string;
 }) {
-  const row =
-    prepared.content === sourceRow.content
-      ? sourceRow
-      : { ...sourceRow, content: prepared.content };
-  const renderLink = (url: string, label?: string, children?: ReactNode) => {
-    const channel = channelForLink(url, directory.channels);
-    return (
-      <MessageLink
-        url={url}
-        label={label}
-        directoryLabel={channelLinkLabel(url, directory.channels)}
-        registry={extensions?.links}
-        onOpenLink={onOpenLink}
-        canOpenLink={canOpenLink}
-        session={session}
-        scope={scope}
-        interactive={interactive}
-        channelPrivate={!!channel?.private}
-      >
-        {children}
-      </MessageLink>
-    );
-  };
-  const renderInline = (text: string) =>
-    extensions ? (
-      <InlineText
-        registry={extensions.inline}
-        content={{ text, message: row }}
-        media={media}
-      />
-    ) : (
-      text
-    );
-  const renderText = (text: string) => {
-    let offset = 0;
-    return messageLinkParts(text).map((part) => {
-      // A trailing bare link yields two empty text parts at the same offset.
-      if (!part.url && !part.text) return null;
-      const key = `${offset}:${part.text}`;
-      offset += part.text.length;
-      return part.url ? (
-        <span key={key}>{renderLink(part.url, part.label)}</span>
-      ) : (
-        <ReferenceText
-          channelId={row.channelId}
-          key={key}
-          text={part.text}
-          mentions={[]}
-          directory={directory}
-          renderText={renderInline}
-          onOpenLink={onOpenLink}
-          extensions={extensions}
-          session={session}
-          scope={scope}
-          interactive={interactive}
-        />
-      );
-    });
-  };
-
+  const row = useMemo(
+    () =>
+      prepared.content === sourceRow.content
+        ? sourceRow
+        : { ...sourceRow, content: prepared.content },
+    [prepared.content, sourceRow],
+  );
   const profiles = participantProfiles ?? directory.profiles;
   const protectionKey = inlineProtectionKey(
     sourceRow,
@@ -633,22 +626,9 @@ function PreparedMessageMarkdown({
   const protectedContent = useMemo(
     () =>
       protectInlineContent(
-        {
-          content: prepared.content,
-          // Seams index the folded body. Leave link-repaired prose unbound, as edits are.
-          ...(sourceRow.edited ||
-          (sourceRow.attachmentSeams && prepared.content !== sourceRow.content)
-            ? { edited: true as const }
-            : {}),
-          ...(sourceRow.attachmentSeams
-            ? { attachmentSeams: sourceRow.attachmentSeams }
-            : {}),
-          mentions: sourceRow.mentions,
-          mentionReferences: sourceRow.mentionReferences ?? [],
-          ...(sourceRow.emoji ? { emoji: sourceRow.emoji } : {}),
-        },
+        sourceRow,
         profiles,
-        prepared.literalRanges,
+        prepared,
         directory.agents,
         prepared.spoilerDelimiters,
       ),
@@ -659,123 +639,216 @@ function PreparedMessageMarkdown({
       protectionKey,
     ],
   );
-  // Explicit profile links are identity locators, not signed notification intent.
-  // Reuse the same control and availability gate as bound prose mentions.
-  const renderProfile = (text: unknown, target: unknown) => {
-    const key = typeof target === "string" ? profileKey(target) : undefined;
-    const agent =
-      !!key &&
-      (directory.agents.some((agent) => agent.pubkey === key) ||
-        (participantProfiles ?? directory.profiles).get(key)?.isAgent);
-    const clickable =
-      interactive && typeof target === "string" && !!canOpenLink?.(target);
-    if (typeof text === "string" && typeof target === "string") {
-      // A namesake-qualified span shows its name; its target is the key.
-      const shown = text.slice(1).replace(/ \([a-f0-9]{64}\)$/i, "");
-      const label = key ? resolveName(key, shown) : shown;
-      const Mention = clickable ? "button" : "span";
-      // Selection copy reads the identity and the whole label (selection-copy.ts).
+  const frozenHandles = useMemo(
+    () =>
+      new Map(
+        (sourceRow.mentionLabels ?? []).flatMap(({ id, handle }) =>
+          handle ? [[id, handle] as const] : [],
+        ),
+      ),
+    [sourceRow.mentionLabels],
+  );
+  const components = useMemo<MessageComponents>(() => {
+    const renderLink = (url: string, label?: string, children?: ReactNode) => {
+      const channel = channelForLink(url, directory.channels);
       return (
-        <Mention
-          type={clickable ? "button" : undefined}
-          className={referenceStyles.link}
-          data-mention-kind={agent ? "agent" : "person"}
-          data-mention-self={key && key === session?.viewer ? "" : undefined}
-          data-profile-target={target}
-          data-mention-name={label}
-          aria-label={clickable ? `View ${label} profile` : undefined}
-          onClick={
-            clickable
-              ? (event) => {
-                  event.currentTarget.focus();
-                  onOpenLink(target);
-                }
-              : undefined
-          }
+        <MessageLink
+          url={url}
+          label={label}
+          directoryLabel={channelLinkLabel(url, directory.channels)}
+          registry={extensions?.links}
+          panels={extensions?.linkPanels}
+          onOpenLink={onOpenLink}
+          canOpenLink={canOpenLink}
+          session={session}
+          scope={scope}
+          interactive={interactive}
+          channelPrivate={!!channel?.private}
+          channelSolo={channel?.channelType === "solo"}
         >
-          <MentionLabel agent={!!agent} label={label} />
-        </Mention>
+          {children}
+        </MessageLink>
       );
-    }
-    return undefined;
-  };
-  const components: MessageComponents = {
-    p: ({ node: _node, ...props }) => (
-      <p
-        {...props}
-        className={largeEmoji ? styles.text : undefined}
-        data-single-emoji={largeEmoji || undefined}
-      />
-    ),
-    a: ({ href: target, children }) => {
-      const href =
-        target &&
-        (parseBuzzLink(target) ||
-        profileKey(target) ||
-        (interactive &&
-          !/^(?:https?|buzz|nostr):/i.test(target) &&
-          canOpenLink?.(target))
-          ? target
-          : safeLinkUrl(target));
-      if (href && profileKey(href)) {
-        const label = labelText(children);
-        return renderProfile(label.startsWith("@") ? label : `@${label}`, href);
-      }
-      return href ? (
-        renderLink(
-          href,
-          labelText(children) === href ? undefined : labelText(children),
-          labelText(children) === href ? undefined : children,
-        )
+    };
+    const renderInline = (text: string) =>
+      extensions ? (
+        <InlineText
+          registry={extensions.inline}
+          content={{ text, message: row }}
+          media={media}
+        />
       ) : (
-        <span>{children}</span>
+        text
       );
-    },
-    img: ({ node: _node, alt }) =>
-      alt ? <span className={styles.imageAlt}>{alt}</span> : null,
-    span: ({ node: _node, children, ...props }) => {
-      if ("data-edited-slot" in props) return edited ? <EditedMarker /> : null;
-      if ((props as Record<string, unknown>)["data-spoiler"] === "true")
-        return (
-          <MessageSpoiler key={row.content} interactive={interactive}>
-            {children}
-          </MessageSpoiler>
-        );
-      const {
-        "data-inline-text": text,
-        "data-profile-target": target,
-        "data-literal-text": literalText,
-      } = props as typeof props & {
-        "data-inline-text"?: unknown;
-        "data-profile-target"?: unknown;
-        "data-literal-text"?: unknown;
-      };
-      const profile = renderProfile(text, target);
-      if (profile) return profile;
-      return typeof text === "string" ? (
-        literalText === "true" ? (
-          text
+    const renderText = (text: string) => {
+      let offset = 0;
+      return messageLinkParts(text)
+        .flatMap((part) => (part.url ? [part] : bareHostParts(part.text)))
+        .map((part) => {
+          // A trailing bare link yields two empty text parts at the same offset.
+          if (!part.url && !part.text) return null;
+          const key = `${offset}:${part.text}`;
+          offset += part.text.length;
+          return part.url ? (
+            <span key={key}>{renderLink(part.url, part.label)}</span>
+          ) : (
+            <ReferenceText
+              channelId={row.channelId}
+              key={key}
+              text={part.text}
+              mentions={[]}
+              directory={directory}
+              renderText={renderInline}
+              onOpenLink={onOpenLink}
+              extensions={extensions}
+              session={session}
+              scope={scope}
+              interactive={interactive}
+            />
+          );
+        });
+    };
+    // Explicit profile links are identity locators, not signed notification intent.
+    // Reuse the same control and availability gate as bound prose mentions.
+    const renderProfile = (text: unknown, target: unknown, signed = false) => {
+      if (typeof text !== "string" || typeof target !== "string")
+        return undefined;
+      const clickable = interactive && !!canOpenLink?.(target);
+      return (
+        <ProfileMention
+          text={text}
+          target={target}
+          profiles={profiles}
+          agents={directory.agents}
+          viewer={session?.viewer}
+          resolveName={resolveName}
+          onOpen={clickable ? onOpenLink : undefined}
+          signed={signed}
+          handles={frozenHandles}
+          media={media}
+        />
+      );
+    };
+    return {
+      p: ({ node: _node, ...props }) => (
+        <p
+          {...props}
+          className={largeEmoji ? styles.text : undefined}
+          data-single-emoji={largeEmoji || undefined}
+        />
+      ),
+      a: ({ href: target, children }) => {
+        const href =
+          target &&
+          (parseBuzzLink(target) ||
+          profileKey(target) ||
+          (interactive &&
+            !/^(?:https?|buzz|nostr):/i.test(target) &&
+            canOpenLink?.(target))
+            ? target
+            : safeLinkUrl(target));
+        if (href && profileKey(href)) {
+          const label = labelText(children);
+          return renderProfile(
+            label.startsWith("@") ? label : `@${label}`,
+            href,
+          );
+        }
+        return href ? (
+          renderLink(
+            href,
+            labelText(children) === href ? undefined : labelText(children),
+            labelText(children) === href ? undefined : children,
+          )
         ) : (
-          renderText(text)
-        )
-      ) : (
-        <span {...props}>{children}</span>
-      );
-    },
-    // Previews are not interactive, so they keep the plain code.
-    pre: (props) => (
-      <CodeFence
-        {...props}
-        copy={interactive}
-        registry={interactive ? extensions?.codeBlocks : undefined}
-        classes={MESSAGE_CODE_CLASSES}
-      />
-    ),
-  };
+          <span>{children}</span>
+        );
+      },
+      img: ({ node: _node, alt }) =>
+        alt ? <span className={styles.imageAlt}>{alt}</span> : null,
+      span: ({ node: _node, children, ...props }) => {
+        if ("data-edited-slot" in props)
+          return edited ? <EditedMarker /> : null;
+        if ((props as Record<string, unknown>)["data-spoiler"] === "true")
+          return (
+            <MessageSpoiler key={row.content} interactive={interactive}>
+              {children}
+            </MessageSpoiler>
+          );
+        const {
+          "data-inline-text": text,
+          "data-profile-target": target,
+          "data-literal-text": literalText,
+        } = props as typeof props & {
+          "data-inline-text"?: unknown;
+          "data-profile-target"?: unknown;
+          "data-literal-text"?: unknown;
+        };
+        const profile = renderProfile(text, target, true);
+        if (profile) return profile;
+        return typeof text === "string" ? (
+          literalText === "true" ? (
+            text
+          ) : (
+            renderText(text)
+          )
+        ) : (
+          <span {...props}>{children}</span>
+        );
+      },
+      // Previews are not interactive, so they keep the plain code.
+      pre: (props) => (
+        <CodeFence
+          {...props}
+          copy={interactive}
+          focusable={interactive}
+          registry={interactive ? extensions?.codeBlocks : undefined}
+          classes={MESSAGE_CODE_CLASSES}
+        />
+      ),
+    };
+  }, [
+    row,
+    directory,
+    session,
+    scope,
+    extensions,
+    media,
+    onOpenLink,
+    canOpenLink,
+    profiles,
+    resolveName,
+    frozenHandles,
+    largeEmoji,
+    interactive,
+    edited,
+  ]);
 
+  const body = useMemo(
+    () => parsedMarkdownBody(protectedContent),
+    [protectedContent],
+  );
+  const fallbackSpoilerSpans = useMemo(
+    () =>
+      body === null && prepared.spoilerDelimiters.length >= 2
+        ? spoilerSpans(prepared.content, prepared.spoilerDelimiters)
+        : [],
+    [body, prepared.content, prepared.spoilerDelimiters],
+  );
+  if (body === null)
+    return (
+      <div key={prepared.content} className={styles.plainText}>
+        {renderPlainFallback(
+          prepared.content,
+          fallbackSpoilerSpans,
+          interactive,
+        )}
+        {edited && <EditedMarker />}
+      </div>
+    );
   const markdown = (
     <MessageComponentsContext value={components}>
-      <MarkdownBody protectedContent={protectedContent} />
+      {body}
     </MessageComponentsContext>
   );
   // Team: message text is user content; the Korean UI translator skips it.
@@ -786,7 +859,7 @@ function PreparedMessageMarkdown({
       {markdown}
     </div>
   );
-}
+});
 
 function elementCount(node: ReactNode): number {
   if (Array.isArray(node))
@@ -798,22 +871,158 @@ function elementCount(node: ReactNode): number {
 // A parsed body keeps ~2 KB, ~1 KB per element and ~2 bytes per character of
 // its key and text. Dense markup has an element every few characters, so weigh
 // both: ~4 MB in all. The elements depend only on the protected content; their
-// components still read the rendering row's context.
-const parsedBodies = recentResults<ReactElement>(
+// components still read the rendering row's context. `null` marks GFM nesting
+// beyond `MAX_MARKDOWN_DEPTH` so the caller renders the same plain-text
+// fallback as `prepared.kind === "plain"`.
+const parsedBodies = recentResults<ReactElement | null>(
   4_000,
-  (key, body) => 2 + elementCount(body) + Math.ceil(key.length / 500),
+  (key, body) =>
+    2 + (body ? elementCount(body) : 0) + Math.ceil(key.length / 500),
 );
 
-/** Plain prose skips micromark: the same tree, then the same plugins. */
-function remarkPlainProse(this: { parser?: unknown }) {
-  this.parser = plainProseTree;
+const MarkdownParagraph = markdownComponents.p as (
+  props: ComponentPropsWithoutRef<"p"> & ExtraProps,
+) => ReactNode;
+const MarkdownSpan = markdownComponents.span as (
+  props: ComponentPropsWithoutRef<"span"> &
+    ExtraProps &
+    Record<string, unknown>,
+) => ReactNode;
+
+/** Direct React elements for `isPlainProse` content, matching the exact DOM
+ * output of `plainProseTree` + `remarkBreaks` + `remarkInlineContent` +
+ * `rehypeEditedSlot` without creating a `unified` / `react-markdown` pipeline. */
+function renderPlainProse(content: string): ReactElement {
+  const paragraphs = plainProseTree(content).children;
+  if (!paragraphs.length) {
+    return <MarkdownSpan data-edited-slot="" />;
+  }
+  const lastIndex = paragraphs.length - 1;
+  const blocks: ReactNode[] = [];
+  for (let pIndex = 0; pIndex < paragraphs.length; pIndex++) {
+    const value = paragraphs[pIndex]?.children[0]?.value ?? "";
+    const lines = value.split(/\r?\n|\r/);
+    const children: ReactNode[] = [];
+    let key = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) children.push(<br key={key++} />);
+      const line = lines[i];
+      if (line)
+        children.push(<MarkdownSpan key={key++} data-inline-text={line} />);
+    }
+    if (pIndex === lastIndex)
+      children.push(<MarkdownSpan key={key++} data-edited-slot="" />);
+    blocks.push(
+      <MarkdownParagraph key={`p-${pIndex}`}>{children}</MarkdownParagraph>,
+    );
+  }
+  return <>{blocks}</>;
 }
 
-const MarkdownBody = memo(function MarkdownBody({
-  protectedContent,
-}: {
-  protectedContent: ProtectedContent;
-}) {
+type CommonMarkNode = {
+  type: string;
+  children?: readonly CommonMarkNode[] | undefined;
+  position?:
+    | {
+        start: { offset?: number | undefined };
+        end: { offset?: number | undefined };
+      }
+    | undefined;
+};
+
+function lowerBound(values: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((values[mid] ?? 0) < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Pair authored spoiler delimiters within each CommonMark parent node,
+ * matching `remarkSpoilers` so the fallback row agrees with previews. */
+function spoilerSpans(
+  content: string,
+  delimiters: readonly number[],
+): readonly [number, number][] {
+  const scan = scanMarkdown(content);
+  if (scan.tooDeep) return [];
+  const spans: [number, number][] = [];
+  const pending: CommonMarkNode[] = [scan.tree as unknown as CommonMarkNode];
+  while (pending.length) {
+    const node = pending.pop();
+    if (
+      !node?.children ||
+      node.type === "code" ||
+      node.type === "inlineCode" ||
+      node.type === "html"
+    )
+      continue;
+    const nodeDelimiters: number[] = [];
+    for (const child of node.children) {
+      if (child.type === "text") {
+        const start = child.position?.start.offset;
+        const end = child.position?.end.offset;
+        if (start === undefined || end === undefined) continue;
+        for (
+          let index = lowerBound(delimiters, start);
+          index < delimiters.length;
+          index++
+        ) {
+          const offset = delimiters[index];
+          if (offset === undefined || offset + 2 > end) break;
+          nodeDelimiters.push(offset);
+        }
+      } else if (child.children) {
+        pending.push(child);
+      }
+    }
+    for (let index = 0; index + 1 < nodeDelimiters.length; index += 2) {
+      const open = nodeDelimiters[index];
+      const close = nodeDelimiters[index + 1];
+      if (open !== undefined && close !== undefined && close > open + 2)
+        spans.push([open, close]);
+    }
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  return spans;
+}
+
+/** Render raw text for a GFM-too-deep body while still masking any authored
+ * `||spoiler||` pairs already verified by `prepareMarkdown` so the row agrees
+ * with previews. */
+function renderPlainFallback(
+  preparedContent: string,
+  spans: readonly [number, number][],
+  interactive: boolean,
+): ReactNode {
+  if (!spans.length) return preparedContent;
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (const [open, close] of spans) {
+    if (open < cursor) continue;
+    if (open > cursor) nodes.push(preparedContent.slice(cursor, open));
+    nodes.push(
+      <MessageSpoiler key={open} interactive={interactive}>
+        {preparedContent.slice(open + 2, close)}
+      </MessageSpoiler>,
+    );
+    cursor = close + 2;
+  }
+  if (cursor < preparedContent.length)
+    nodes.push(preparedContent.slice(cursor));
+  return nodes;
+}
+
+/** Single GFM depth boundary for message rendering: returns `null` when GFM
+ * nesting exceeds `MAX_MARKDOWN_DEPTH` (either from a cached `parseGfm` result
+ * or a `TOO_DEEP` throw from `remarkSingletonGfm`), and caches that decision
+ * so repeated renders do not re-parse. */
+function parsedMarkdownBody(
+  protectedContent: ProtectedContent,
+): ReactElement | null {
   return parsedBodies(
     JSON.stringify([
       protectedContent.content,
@@ -821,29 +1030,46 @@ const MarkdownBody = memo(function MarkdownBody({
       protectedContent.parts,
     ]),
     // The default export is a hook-free function: calling it keeps its result.
-    () =>
-      Markdown({
-        remarkPlugins: [
-          // Protection only inserts placeholders isPlainProse rejects, so this
-          // agrees with prepareMarkdown's check on the raw content.
-          ...(isPlainProse(protectedContent.content) ? [remarkPlainProse] : []),
-          remarkGfm,
-          [remarkBareLinkEnd, protectedContent.content],
-          remarkBreaks,
-          [remarkSpoilers, `<${protectedContent.prefix}spoiler\uE002>`],
-          [remarkInlineContent, protectedContent],
-          remarkLiteralHtml,
-        ],
-        rehypePlugins: [rehypeMarkupNewlines, rehypeEditedSlot],
-        components: markdownComponents,
-        skipHtml: true,
-        // The live anchor renderer validates URLs. Cached parsing cannot decide
-        // whether a panel contribution is still registered.
-        urlTransform: (value) => value,
-        children: protectedContent.content,
-      }),
+    () => {
+      if (isPlainProse(protectedContent.content))
+        return renderPlainProse(protectedContent.content);
+      const cachedGfm =
+        protectedContent.parts.length === 0 &&
+        !protectedContent.content.includes(placeholder.start)
+          ? peekGfm(protectedContent.content)
+          : undefined;
+      if (cachedGfm?.tooDeep) return null;
+      const parserPlugin = cachedGfm
+        ? [remarkCachedTree, cachedGfm.tree]
+        : remarkSingletonGfm;
+      try {
+        return Markdown({
+          remarkPlugins: [
+            parserPlugin as never,
+            [remarkBareLinkEnd, protectedContent.content],
+            remarkBreaks,
+            [
+              remarkSpoilers,
+              `<${protectedContent.prefix}spoiler${placeholder.end}>`,
+            ],
+            [remarkInlineContent, protectedContent],
+            remarkLiteralHtml,
+          ],
+          rehypePlugins: [rehypeMarkupNewlines, rehypeEditedSlot],
+          components: markdownComponents,
+          skipHtml: true,
+          // The live anchor renderer validates URLs. Cached parsing cannot decide
+          // whether a panel contribution is still registered.
+          urlTransform: (value) => value,
+          children: protectedContent.content,
+        });
+      } catch (error) {
+        if (isMarkdownTooDeep(error)) return null;
+        throw error;
+      }
+    },
   );
-});
+}
 
 function MessageSpoiler({
   children,

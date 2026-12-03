@@ -94,9 +94,11 @@ it.each(["failed", "unknown"] as const)(
     );
     const { rerender } = render(view());
     if (delivery === "unknown")
-      expect(screen.getByRole("status").textContent).toContain(
-        "Retry sends the same message",
-      );
+      expect(
+        screen.getByText(/Retry sends the same message/, {
+          selector: '[role="status"]',
+        }),
+      ).toBeDefined();
     const editor = screen.getByRole("textbox");
     const retry = screen.getByRole("button", { name: "Retry" });
     retry.focus();
@@ -205,14 +207,13 @@ it("renders Markdown and downloads the resolved attachment, without falling back
   const { rerender } = render(view());
   expect(screen.getByText("Notes").tagName).toBe("STRONG");
   fireEvent.click(screen.getByRole("button", { name: "Download notes.txt" }));
-  // Team build: the click first asks the host for a saved copy.
+  // The card first hears from the host that no copy is saved.
   await waitFor(() =>
-    expect(invoke).toHaveBeenCalledWith("media_download", expect.anything()),
+    expect(invoke).toHaveBeenCalledWith("media_download", {
+      source,
+      name: "notes.txt",
+    }),
   );
-  expect(invoke).toHaveBeenCalledWith("media_download", {
-    source,
-    name: "notes.txt",
-  });
   const attachment = value.rows[0].attachments[0];
   assert(attachment);
   attachment.source = null;
