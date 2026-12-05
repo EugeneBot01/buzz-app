@@ -129,6 +129,16 @@ jobs:
           fi
           gh release upload team-app-latest latest.json --repo "$GITHUB_REPOSITORY" --clobber
           echo "team-app-latest now points at v${VERSION}"
+          # First installs: the same two links always hold the newest promoted
+          # installers, so a link shared once never goes stale.
+          FIRST=$(mktemp -d)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D "$FIRST" \
+            -p "*_aarch64.dmg" -p "*_x64.dmg"
+          cp "$FIRST"/*_aarch64.dmg "$FIRST/SHIBALPOINT-mac-apple-silicon.dmg"
+          cp "$FIRST"/*_x64.dmg "$FIRST/SHIBALPOINT-mac-intel.dmg"
+          gh release upload team-app-latest --repo "$GITHUB_REPOSITORY" --clobber \
+            "$FIRST/SHIBALPOINT-mac-apple-silicon.dmg" "$FIRST/SHIBALPOINT-mac-intel.dmg"
+          echo "first-install links now hold v${VERSION}"
 
       - name: Tell the team in Buzz
         # Rings a Buzz workflow's webhook, which posts the update notice in the
