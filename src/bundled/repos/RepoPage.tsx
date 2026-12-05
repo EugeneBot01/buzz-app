@@ -27,10 +27,7 @@ import {
 } from "../../features/relay/recovery";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
-import {
-  MAX_MARKDOWN_LENGTH,
-  scanMarkdown,
-} from "../../features/relay/message-content";
+import { MAX_MARKDOWN_LENGTH } from "../../features/relay/message-content";
 import {
   EntityFailure,
   entityFailure,
@@ -46,6 +43,7 @@ import {
   type EntityRoute,
 } from "../../features/repos/routes";
 import type { GitSnapshot } from "../../features/repos/git";
+import { formatFileSize } from "../../features/messages/FileAttachment";
 import { formatPublicKey } from "../../shared/identity/public-key";
 import { FullPageSurface } from "../../shared/design-system/ui/FullPageSurface";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -56,6 +54,7 @@ import type {
   CodeBlockRenderer,
   ContributionReader,
 } from "../../features/conversation/contracts";
+import { guardDocument } from "../../features/markdown/guard";
 import {
   MarkdownDocument,
   sharedComponents,
@@ -532,6 +531,9 @@ function Destination({
   );
 }
 
+const commitCount = (count: number) =>
+  `${count} ${count === 1 ? "commit" : "commits"}`;
+
 function GitContent({
   git,
   active,
@@ -553,7 +555,10 @@ function GitContent({
         {git.file.content !== null ? (
           <pre className="repo-code text-code">{git.file.content}</pre>
         ) : (
-          <p>Binary file or text larger than 1 MiB ({git.file.size} bytes).</p>
+          <p>
+            Binary file, or text too large to show (
+            {formatFileSize(git.file.size)}).
+          </p>
         )}
       </>
     ) : (
@@ -564,7 +569,7 @@ function GitContent({
             <Button variant="link" onClick={() => selectFile(file.path)}>
               {file.path}
             </Button>
-            <small>{file.size} bytes</small>
+            <small>{formatFileSize(file.size)}</small>
           </li>
         ))}
         {!git.files.length && <li>No files.</li>}
@@ -573,14 +578,19 @@ function GitContent({
   if (active === "commits")
     return git.diff !== null ? (
       <>
-        <h2 className="text-heading">Commit {git.head}</h2>
+        <h2 className="text-heading">
+          Commit{" "}
+          <span title={git.head ?? undefined}>{git.head?.slice(0, 10)}</span>
+        </h2>
         <section aria-label="Commit changes">
           <pre className="repo-code text-code">{git.diff}</pre>
         </section>
       </>
     ) : (
       <>
-        <p className="text-secondary">Latest {git.commits.length} commits</p>
+        <p className="text-secondary">
+          Latest {commitCount(git.commits.length)}
+        </p>
         <ul className="repo-list">
           {git.commits.map((commit) => (
             <li key={commit.hash}>
@@ -601,7 +611,7 @@ function GitContent({
   return (
     <>
       <p className="text-secondary">
-        Contributors in the latest {git.commits.length} commits
+        Contributors in the latest {commitCount(git.commits.length)}
       </p>
       <ul className="repo-list">
         {[...counts]
@@ -609,7 +619,7 @@ function GitContent({
           .map(([name, count]) => (
             <li key={name}>
               <span>{name}</span>
-              <small>{count} commits</small>
+              <small>{commitCount(count)}</small>
             </li>
           ))}
       </ul>
@@ -682,8 +692,15 @@ export function Body({
 }) {
   const codeBlocks = useContext(RepoCodeBlocks);
   const plain = useMemo(
-    () => text.length > MAX_MARKDOWN_LENGTH || scanMarkdown(text).tooDeep,
+    () => !guardDocument(text, PROFILE, { chars: MAX_MARKDOWN_LENGTH }),
     [text],
+  );
+  const urlTransform = useMemo(
+    () => (url: string) => {
+      if (isBuzzLink(url)) return buzzLinkTarget(url, scope) ? url : "";
+      return /^(https?:|mailto:)/i.test(url) ? url : "";
+    },
+    [scope],
   );
   const links = useMemo(() => ({ open, scope }), [open, scope]);
   if (plain) return <div className="repo-markdown repo-plain">{text}</div>;
@@ -693,10 +710,7 @@ export function Body({
         content={text}
         profile={PROFILE}
         // Buzz links are admitted only in the current scope.
-        urlTransform={(url) => {
-          if (isBuzzLink(url)) return buzzLinkTarget(url, scope) ? url : "";
-          return /^(https?:|mailto:)/i.test(url) ? url : "";
-        }}
+        urlTransform={urlTransform}
         components={COMPONENTS}
         capabilities={{ codeBlocks, copy: true }}
         scale="document"

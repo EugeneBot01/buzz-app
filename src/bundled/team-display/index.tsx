@@ -2,11 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import type { PluginModule } from "../../plugins/api";
 import type { PagesReader } from "../../features/pages/service";
 import type { RelayData } from "../../features/relay/service";
-import {
-  orderPages,
-  pagePlacement,
-  pagePresentation,
-} from "../../app/shell/presentation";
+import { orderPages, pagePresentation } from "../../app/shell/presentation";
 import { DotsThreeIcon } from "../../shared/design-system/icons/index";
 import { Button } from "../../shared/design-system/ui/Button";
 import { InlineHeader } from "../../shared/design-system/ui/Header";
@@ -374,7 +370,8 @@ function TopTabs({ pages }: { pages: PagesReader }) {
     orderPages(
       all.filter(
         (page) =>
-          pagePlacement(page) === "dock" && page.key !== ALWAYS_SHOWN_TAB,
+          // Every app is a sidebar row now; Messages is the sidebar itself.
+          page.key !== ALWAYS_SHOWN_TAB,
       ),
     ),
     settings.tabOrder,

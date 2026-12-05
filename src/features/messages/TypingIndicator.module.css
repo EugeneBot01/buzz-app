@@ -30,7 +30,13 @@
 }
 
 .typing > [data-agent-response-preview] {
-  width: min(100%, var(--timeline-measure, var(--team-timeline-measure, var(--buzz-message-width, 52rem))));
+  width: min(
+    100%,
+    var(
+      --timeline-measure,
+      var(--team-timeline-measure, var(--buzz-message-width, 52rem))
+    )
+  );
 }
 
 .dots {
@@ -81,7 +87,13 @@
 }
 
 .typing[data-in-flow] {
-  width: min(100%, var(--timeline-measure, var(--team-timeline-measure, var(--buzz-message-width, 52rem))));
+  width: min(
+    100%,
+    var(
+      --timeline-measure,
+      var(--team-timeline-measure, var(--buzz-message-width, 52rem))
+    )
+  );
   margin-inline: auto;
   padding: 0;
 }
@@ -90,9 +102,11 @@
 .typing[data-audience="humans"] {
   position: absolute;
   inset-block-end: calc(100% + var(--space-half));
-  inset-inline: var(--space-4);
+  /* Beside a docked workspace aside, as the composer is. */
+  inset-inline: var(--space-4)
+    calc(var(--space-4) + var(--timeline-aside-width, 0px));
   inline-size: min(
-    calc(100% - 2 * var(--space-4)),
+    calc(100% - var(--timeline-aside-width, 0px) - 2 * var(--space-4)),
     var(--team-timeline-measure, var(--buzz-message-width, 52rem))
   );
   margin-inline: auto;
@@ -102,5 +116,7 @@
 }
 /* Matches the composer, which spans a compact list's full width. */
 :where(html[data-message-density="compact"]) .typing[data-audience="humans"] {
-  inline-size: calc(100% - 2 * var(--space-4));
+  inline-size: calc(
+    100% - var(--timeline-aside-width, 0px) - 2 * var(--space-4)
+  );
 }
